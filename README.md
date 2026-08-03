@@ -1,172 +1,346 @@
-# Sentinel
-Sentinel is an API Gateway - a server that sits between clients and our backend services.
-# Sentinel — API Gateway
+# Sentinel — API Gateway & Security Layer
 
-A lightweight API gateway built with **Fastify** and **Redis**, implementing the three patterns that sit in front of most production microservice architectures: stateless JWT authentication, sliding-window rate limiting, and a circuit breaker. Built as a focused, explainable systems project rather than a kitchen-sink demo.
+A lightweight API Gateway built with **Fastify** and **Redis** that implements important backend reliability and security patterns used in microservice architectures.
 
----
+Sentinel provides centralized request handling with:
 
-## What it does
+* Stateless JWT authentication
+* Redis-based sliding window rate limiting
+* Redis-backed circuit breaker pattern
+* Backend failure detection and recovery
 
-Every request to `/api/*` passes through three checks before it's forwarded to a backend service:
-
-1. **JWT auth** — verifies the token's signature and expiry. No sessions, no server-side state.
-2. **Rate limiting** — a Redis sorted-set (sliding-window log) tracks each user's request timestamps, rejecting anyone over the limit with no fixed-window boundary exploit.
-3. **Circuit breaker** — tracks backend health in Redis (CLOSED / OPEN / HALF_OPEN). If a backend is failing, the gateway stops calling it entirely instead of letting every request hang on a timeout.
-
-Requests that pass all three are forwarded to the backend with trust headers (`X-User-ID`, `X-Request-ID`, `X-Gateway`) attached, so the backend never has to re-verify the token itself.
+The project focuses on understanding and implementing production-style gateway concepts in a simple, explainable system.
 
 ---
 
-## Architecture
+# What it does
+
+Every request to the backend service passes through the gateway layer.
+
+The gateway handles:
+
+### 1. JWT Authentication
+
+The gateway verifies incoming JWT tokens before allowing requests to reach backend services.
+
+Benefits:
+
+* Stateless authentication
+* No server-side session storage
+* Secure API access control
+
+---
+
+### 2. Sliding Window Rate Limiting
+
+Sentinel uses Redis to track request activity and control excessive traffic.
+
+The rate limiter prevents:
+
+* API abuse
+* Excessive requests from a single user
+* Backend overload
+
+Redis stores request tracking information so the gateway remains scalable.
+
+---
+
+### 3. Circuit Breaker
+
+Sentinel monitors backend availability using a Redis-backed circuit breaker.
+
+The circuit breaker follows three states:
 
 ```
-                    ┌─────────────────────────────┐
-   Client  ───────▶ │       SENTINEL GATEWAY       │
-                    │                              │
-                    │  1. onRequest: Auth (JWT)    │
-                    │  2. preHandler: Rate limit   │──▶ Redis (sorted set: rate_limit:*)
-                    │  3. preHandler: Circuit chk  │──▶ Redis (state string: circuit:state)
-                    │  4. Forward + add headers    │
-                    └──────────────┬───────────────┘
-                                   │
-                                   ▼
-                          Backend Service(s)
+              Success
+                 |
+                 v
+             HALF_OPEN
+            /        \
+           /          \
+      Failure       Success
+         |             |
+         v             v
+       OPEN -------- CLOSED
 ```
 
-The gateway itself is **stateless** — no per-client data lives in the Node process. Every piece of state that needs to persist across requests (rate-limit counts, circuit state) lives in Redis instead, which is what makes it safe to run multiple copies of the gateway behind a load balancer with no sticky sessions.
+### CLOSED
 
-**Why this order:** cheapest and most certain rejection first. JWT verification is pure CPU, no I/O. Rate limiting is one Redis round-trip. Circuit breaker is another Redis read. Only after all three "cheap no" checks pass does the gateway pay for an actual network call to the backend.
+Requests flow normally to the backend.
+
+### OPEN
+
+After repeated backend failures, the gateway stops forwarding requests and immediately returns an error instead of continuously hitting an unhealthy service.
+
+### HALF_OPEN
+
+After a timeout period, the gateway allows a trial request.
+
+* Success → Circuit moves to CLOSED
+* Failure → Circuit returns to OPEN
 
 ---
 
-## Tech stack
+# Architecture
 
-| Layer | Choice | Why |
-|---|---|---|
-| Framework | Fastify | Schema-based validation compiled ahead of time — 2-3x the throughput of Express on the same hardware |
-| State store | Redis (`ioredis`) | Sub-millisecond reads on every request; rate-limit/circuit data doesn't need durability |
-| Auth | `@fastify/jwt` | Stateless, HMAC-SHA256 signed tokens |
-| Load testing | `autocannon` | Quick, scriptable throughput numbers |
-| Testing | Jest | Minimum viable coverage on the rate limiter |
+```
+                 Client
+                    |
+                    v
+        +-------------------------+
+        |   SENTINEL GATEWAY      |
+        |                         |
+        |  JWT Authentication     |
+        |  Rate Limiting          |
+        |  Circuit Breaker        |
+        +------------+------------+
+                     |
+                     |
+                     v
+              Backend Service
+
+
+              Redis
+                |
+                |
+   +------------+-------------+
+   |                          |
+Rate Limit Data        Circuit State
+                         CLOSED
+                         OPEN
+                         HALF_OPEN
+```
 
 ---
 
-## Getting started
+# Why Redis?
 
-### Prerequisites
-- Node.js 18+ (uses native `fetch`)
-- Docker (for Redis)
+The gateway stores shared state in Redis instead of local memory.
 
-### Setup
+Redis manages:
+
+* Rate limit counters
+* Circuit breaker state
+* Failure counts
+* Circuit timestamps
+
+This makes the gateway easier to scale horizontally because multiple gateway instances can share the same state.
+
+---
+
+# Tech Stack
+
+| Component        | Technology     |
+| ---------------- | -------------- |
+| Runtime          | Node.js        |
+| Framework        | Fastify        |
+| Authentication   | JWT            |
+| State Management | Redis          |
+| Redis Client     | ioredis        |
+| Containerization | Docker         |
+| API Testing      | Curl / Postman |
+
+---
+
+# Getting Started
+
+## Prerequisites
+
+Install:
+
+* Node.js 18+
+* Docker Desktop
+
+---
+
+## Installation
+
+Clone the repository:
 
 ```bash
-git clone <your-repo-url>
-cd sentinel-gateway
-npm install
-docker compose up -d          # starts Redis on localhost:6379
-cp .env.example .env          # then fill in your own JWT_SECRET
-npm run dev
+git clone https://github.com/Trishita01/Sentinel.git
+
+cd Sentinel
 ```
 
-### Environment variables
+Install dependencies:
+
+```bash
+npm install
+```
+
+Start Redis:
+
+```bash
+docker compose up -d
+```
+
+Create environment variables:
 
 ```
 PORT=3000
-JWT_SECRET=change-this-to-something-long-and-random
+JWT_SECRET=your_secret_key
 REDIS_URL=redis://localhost:6379
-BACKEND_URL=http://localhost:4000
-RATE_LIMIT_MAX=10
-RATE_LIMIT_WINDOW_MS=60000
-CIRCUIT_FAILURE_THRESHOLD=5
-CIRCUIT_RESET_MS=30000
 ```
 
-You'll also need a backend to point at — any server returning JSON on `BACKEND_URL` works. A 5-line Express/Fastify app returning `{ hello: 'world' }` is enough for a demo.
-
----
-
-## Usage
+Start the gateway:
 
 ```bash
-# 1. Log in to get a token
-curl -X POST localhost:3000/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"trish"}'
-
-# 2. Call through the gateway
-curl localhost:3000/api/hello \
-  -H "Authorization: Bearer <token>"
-
-# 3. Health check
-curl localhost:3000/health
+npm run dev
 ```
 
-### What you'll see
+The gateway runs on:
 
-| Scenario | Response |
-|---|---|
-| Valid token, under rate limit, backend healthy | `200` — proxied response from backend |
-| Missing or invalid token | `401` |
-| Over the rate limit | `429` |
-| Backend unreachable, circuit still closed | `502` |
-| Backend unreachable, circuit tripped open | `503` — fails instantly, doesn't wait on a timeout |
+```
+http://localhost:3000
+```
 
 ---
 
-## Testing & load testing
-
-```bash
-npx jest
-npx autocannon -c 10 -d 10 -H "Authorization: Bearer <token>" localhost:3000/api/hello
-```
-
-<!-- Fill this in with your actual autocannon numbers once you've run it, e.g.: -->
-<!-- Sustained ~X req/sec at 10 concurrent connections in local testing. -->
-
----
-
-## Project structure
+# Project Structure
 
 ```
-sentinel-gateway/
-├── src/
+Sentinel
+│
+├── src
 │   ├── server.js
-│   ├── plugins/
-│   │   ├── redis.js       # decorates fastify.redis, shared across all routes
-│   │   └── auth.js        # decorates fastify.verifyAuth
-│   ├── middleware/
-│   │   ├── rateLimiter.js
-│   │   └── circuitBreaker.js
-│   └── routes/
-│       ├── auth.js        # POST /login
-│       └── gateway.js     # ALL /api/*
-├── test/
+│   ├── routes
+│   │   └── gateway.js
+│   └── plugins
+│       └── redis.js
+│
+├── backend
+│   └── Backend service used for testing
+│
 ├── docker-compose.yml
+├── package.json
+├── package-lock.json
 └── .env
 ```
 
 ---
 
-## Known limitations
+# Testing
 
-Being upfront about these rather than pretending it's production-ready:
+The project was tested manually using:
 
-- **No token revocation** — JWTs can't be invalidated before expiry without an additional blocklist.
-- **Rate limiting is per-user only** — no per-IP or per-endpoint limiting yet.
-- **Circuit breaker state is global per backend**, not per-endpoint — one failing route trips the circuit for the whole backend.
-- **Fails closed if Redis is unreachable** — a real limitation; a production version would need a fallback (e.g. allow-through with alerting, or a local in-memory fallback) rather than blocking all traffic.
+* Curl requests
+* Redis CLI
+* Docker Redis container
 
-## What I'd add next
+## Circuit Breaker Testing
 
-- Per-IP and per-endpoint rate limiting
-- A Redis-backed token blocklist for revocation
-- Swagger docs via `@fastify/swagger`
-- Dockerize the gateway itself and deploy (Railway/Render)
-- Point `BACKEND_URL` at a real service instead of a mock — this project pairs naturally with a RAG-based backend as "gateway fronting a real AI service"
+### Backend unavailable
+
+Repeated backend failures increase the failure counter.
+
+Example:
+
+```
+Failure 1
+Failure 2
+Failure 3
+Failure 4
+Failure 5
+```
+
+After reaching the threshold:
+
+```
+Circuit OPEN
+```
+
+The gateway stops forwarding requests.
 
 ---
 
-## Why this project
+### OPEN State
 
-Sentinel implements the same three patterns — API gateway, sliding-window rate limiting, circuit breaker — that Netflix, Uber, and most microservice architectures at scale rely on to keep one failing or abusive client from taking down everything behind it. Built to be small enough to fully understand and explain end to end, not to look impressive by being large.
+Requests are blocked immediately:
+
+Response:
+
+```json
+{
+  "message": "Circuit breaker OPEN"
+}
+```
+
+---
+
+### HALF_OPEN Recovery
+
+After the timeout period:
+
+```
+OPEN → HALF_OPEN
+```
+
+The gateway sends a trial request.
+
+If backend is still unavailable:
+
+```
+HALF_OPEN → OPEN
+```
+
+If backend recovers:
+
+```
+HALF_OPEN → CLOSED
+```
+
+---
+
+# Current Features
+
+✅ Fastify API Gateway
+✅ JWT Authentication
+✅ Redis Integration
+✅ Sliding Window Rate Limiting
+✅ Circuit Breaker Pattern
+✅ CLOSED / OPEN / HALF_OPEN States
+✅ Docker-based Redis Setup
+
+---
+
+# Known Limitations
+
+This project focuses on learning and implementing core gateway patterns.
+
+Current limitations:
+
+* JWT token revocation is not implemented
+* Rate limiting is currently basic
+* Circuit breaker state is maintained per backend service
+* Redis failure fallback strategy is not implemented
+
+---
+
+# Future Improvements
+
+Possible enhancements:
+
+* Add Swagger API documentation
+* Add automated unit and integration tests
+* Add Docker container for gateway service
+* Add distributed tracing
+* Add monitoring using Prometheus and Grafana
+* Add per-user and per-IP rate limiting
+* Add JWT blacklist using Redis
+* Deploy gateway and backend services to cloud infrastructure
+
+---
+
+# Why Sentinel?
+
+Modern microservice systems require a layer that controls traffic, secures APIs, and protects services from failures.
+
+Sentinel demonstrates how API gateways help improve:
+
+* Security
+* Reliability
+* Fault tolerance
+* Traffic management
+
+The project was built to understand real backend engineering concepts used in distributed systems.
